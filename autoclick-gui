@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Small autoclicker window (GTK 4 / libadwaita, uses ydotool).
+
+Start counts down 3 s so you can move the mouse to the target, then clicks
+wherever the pointer is. Launch it again to stop clicking.
+While the window is open, F8 starts/stops clicking right away from anywhere
+(bound in Hyprland on start, unbound on exit, so F8 is free otherwise).
+"""
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Adw, Gio, GLib, GLibUnix, Gtk  # noqa: E402
+
+BUTTONS = [("Left", "0xC0"), ("Right", "0xC1"), ("Middle", "0xC2")]
+COUNTDOWN = 3
+APP_ID = "dev.peanut.Autoclicker"
+F8_CMD = ("gdbus call --session --dest " + APP_ID + " --object-path /dev/peanut/Autoclicker"
+          " --method org.gtk.Actions.Activate toggle [] {}")
+
+
+def hypr(lua):
+    subprocess.run(["hyprctl", "eval", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.click_id = 0   # GLib timer that clicks
+        self.count_id = 0   # GLib timer for the countdown
+        self.left = 0
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        toggle = Gio.SimpleAction.new("toggle", None)
+        toggle.connect("activate", lambda *_: self.hotkey())
+        self.add_action(toggle)
+        for sig in (2, 15):  # SIGINT, SIGTERM: quit properly so F8 gets unbound
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: self.quit() or False)
+        hypr('hl.unbind("F8")')  # drop a leftover bind from a crash
+        hypr(f'hl.bind("F8", hl.dsp.exec_cmd("{F8_CMD}"))')
+
+    def do_shutdown(self):
+        self.stop()
+        hypr('hl.unbind("F8")')
+        Adw.Application.do_shutdown(self)
+
+    def hotkey(self):
+        """F8: stop if running, else click right away (no countdown)."""
+        if self.busy():
+            self.stop()
+        elif self.win:
+            self.set_running(True)
+            self.start_clicking()
+
+    def do_activate(self):
+        if self.win:                 # launched again: stop and show
+            self.stop()
+            self.win.present()
+            return
+        self.build()
+        self.win.present()
+
+    def build(self):
+        self.win = Adw.ApplicationWindow(application=self, title="Autoclicker",
+                                         default_width=340, resizable=False)
+        self.win.connect("close-request", lambda *_: self.stop() or False)
+
+        self.cps = Adw.SpinRow.new_with_range(1, 100, 1)
+        self.cps.set_title("Clicks per second")
+        self.cps.set_value(20)
+
+        self.button = Adw.ComboRow(title="Mouse button",
+                                   model=Gtk.StringList.new([b[0] for b in BUTTONS]))
+
+        group = Adw.PreferencesGroup()
+        group.add(self.cps)
+        group.add(self.button)
+
+        self.toggle = Gtk.Button(label="Start")
+        self.toggle.add_css_class("pill")
+        self.toggle.add_css_class("suggested-action")
+        self.toggle.connect("clicked", self.on_toggle)
+
+        self.status = Gtk.Label(label=f"Starts {COUNTDOWN} s after you press Start")
+        hint = Gtk.Label(label="F8 starts and stops from anywhere")
+        hint.add_css_class("caption")
+        hint.add_css_class("dim-label")
+        self.status.add_css_class("dim-label")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_top=12, margin_bottom=18, margin_start=18, margin_end=18)
+        box.append(group)
+        box.append(self.toggle)
+        box.append(self.status)
+        box.append(hint)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(box)
+        self.win.set_content(view)
+
+    def busy(self):
+        return bool(self.click_id or self.count_id)
+
+    def on_toggle(self, _btn):
+        if self.busy():
+            self.stop()
+        else:
+            self.left = COUNTDOWN
+            self.set_running(True)
+            self.tick_countdown()
+            self.count_id = GLib.timeout_add(1000, self.tick_countdown)
+
+    def tick_countdown(self):
+        if self.left == 0:
+            self.count_id = 0
+            self.start_clicking()
+            return False
+        self.status.set_label(f"Move the mouse to the target… {self.left}")
+        self.left -= 1
+        return True
+
+    def start_clicking(self):
+        code = BUTTONS[self.button.get_selected()][1]
+        interval = max(1, round(1000 / self.cps.get_value()))
+        self.status.set_label("Clicking. Press F8 to stop")
+        self.click_id = GLib.timeout_add(interval, self.click, code)
+
+    def click(self, code):
+        try:
+            Gio.Subprocess.new(["ydotool", "click", code],
+                               Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error as e:
+            self.stop()
+            self.status.set_label(f"ydotool failed: {e.message}")
+            return False
+        return True
+
+    def stop(self):
+        for attr in ("click_id", "count_id"):
+            if getattr(self, attr):
+                GLib.source_remove(getattr(self, attr))
+                setattr(self, attr, 0)
+        if self.win:
+            self.set_running(False)
+            self.status.set_label(f"Starts {COUNTDOWN} s after you press Start")
+
+    def set_running(self, on):
+        self.toggle.set_label("Stop" if on else "Start")
+        self.toggle.remove_css_class("destructive-action" if not on else "suggested-action")
+        self.toggle.add_css_class("destructive-action" if on else "suggested-action")
+        self.cps.set_sensitive(not on)
+        self.button.set_sensitive(not on)
+
+
+if __name__ == "__main__":
+    App().run(None)

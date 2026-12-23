@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Wayland autoclicker (ydotool). Run once to start, again to stop.
+# Usage: autoclick [clicks-per-second] [left|right|middle]
+pidfile="${XDG_RUNTIME_DIR:-/tmp}/autoclick.pid"
+
+if [[ -f $pidfile ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+    kill "$(cat "$pidfile")"; rm -f "$pidfile"
+    notify-send -t 1500 "Autoclicker" "Stopped" 2>/dev/null
+    exit 0
+fi
+
+cps=${1:-20}
+case ${2:-left} in
+    left) btn=0xC0 ;; right) btn=0xC1 ;; middle) btn=0xC2 ;;
+    *) echo "button must be left, right or middle" >&2; exit 1 ;;
+esac
+delay=$(awk "BEGIN{print 1/$cps}")
+
+notify-send -t 1500 "Autoclicker" "Started: $cps CPS, ${2:-left} click" 2>/dev/null
+( while true; do ydotool click "$btn" >/dev/null; sleep "$delay"; done ) &
+echo $! > "$pidfile"

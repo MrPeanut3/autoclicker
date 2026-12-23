@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Autoclicker
+Comment=Click repeatedly on Wayland (ydotool)
+Exec=autoclick-gui
+Icon=input-mouse
+Terminal=false
+Categories=Utility;
